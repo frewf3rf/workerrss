@@ -141,7 +141,7 @@ async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_ur
             return
 
     for dev_id in dev_ids:
-        url = f"{db_url}/messages/{dev_id}.json?limitToLast=15&orderBy=%22%24key%22"
+        url = f"{db_url}/messages/{dev_id}.json?orderBy=%22%24key%22&endAt=%222999999999999%22&limitToLast=25"
         async with sem:
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
@@ -191,9 +191,31 @@ async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_ur
             pass
 
 
+async def load_shard_urls():
+    all_urls = []
+    if SUPABASE_DSN:
+        try:
+            conn = await asyncpg.connect(SUPABASE_DSN, ssl="require")
+            rows = await conn.fetch("SELECT url FROM unqiuefb WHERE active = TRUE ORDER BY url")
+            await conn.close()
+            all_urls = [r["url"].strip().rstrip("/") for r in rows if r["url"]]
+        except Exception as e:
+            print(f"Failed loading unqiuefb from Supabase: {e}", flush=True)
+    urls = all_urls[SHARD_INDEX::TOTAL_SHARDS]
+    stats["shard_urls"] = len(urls)
+    return urls
+
+
 async def poll_loop(session: aiohttp.ClientSession, urls: list[str]):
     sem = asyncio.Semaphore(CONCURRENCY)
+    last_refresh = time.time()
     while True:
+        if time.time() - last_refresh >= (10 if not urls else 30):
+            urls = await load_shard_urls()
+            last_refresh = time.time()
+        if not urls:
+            await asyncio.sleep(5)
+            continue
         tasks = [poll_one(session, sem, u) for u in urls]
         await asyncio.gather(*tasks, return_exceptions=True)
         stats["cycles"] += 1
@@ -224,20 +246,7 @@ async def handle_index(request):
 
 
 async def start_workers(app):
-    all_urls = []
-    if SUPABASE_DSN:
-        try:
-            conn = await asyncpg.connect(SUPABASE_DSN, ssl="require")
-            rows = await conn.fetch("SELECT url FROM unqiuefb WHERE active = TRUE ORDER BY url")
-            await conn.close()
-            all_urls = [r["url"].strip().rstrip("/") for r in rows if r["url"]]
-        except Exception as e:
-            print(f"Failed loading unqiuefb from Supabase: {e}", flush=True)
-    if not all_urls and os.path.exists("urls.json"):
-        with open("urls.json", "r", encoding="utf-8") as f:
-            all_urls = json.load(f)
-    urls = all_urls[SHARD_INDEX::TOTAL_SHARDS]
-    stats["shard_urls"] = len(urls)
+    urls = await load_shard_urls()
     app["writer_task"] = asyncio.create_task(db_writer())
     connector = aiohttp.TCPConnector(limit=CONCURRENCY)
     app["http_session"] = aiohttp.ClientSession(connector=connector)

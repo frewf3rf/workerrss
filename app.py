@@ -43,6 +43,7 @@ stats = {
 }
 
 queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
+container_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
 
 
 def is_spam(key: str, val) -> bool:
@@ -76,24 +77,54 @@ async def db_writer():
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
         ON CONFLICT (source_url, device_id, msg_key) DO NOTHING
     """
+    upsert_container_sql = """
+        INSERT INTO firebase_containers
+            (source_url, device_id, phone_number, device_name, os_version, online, last_seen, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+        ON CONFLICT (source_url, device_id) DO UPDATE SET
+            phone_number = CASE WHEN EXCLUDED.phone_number <> '' THEN EXCLUDED.phone_number ELSE firebase_containers.phone_number END,
+            device_name = CASE WHEN EXCLUDED.device_name <> '' THEN EXCLUDED.device_name ELSE firebase_containers.device_name END,
+            os_version = CASE WHEN EXCLUDED.os_version <> '' THEN EXCLUDED.os_version ELSE firebase_containers.os_version END,
+            online = EXCLUDED.online,
+            last_seen = NOW(),
+            updated_at = NOW()
+    """
 
     while True:
-        batch = []
-        item = await queue.get()
-        batch.append(item)
-        while len(batch) < 100 and not queue.empty():
-            batch.append(queue.get_nowait())
+        did_work = False
+        if not queue.empty():
+            did_work = True
+            batch = []
+            while len(batch) < 100 and not queue.empty():
+                batch.append(queue.get_nowait())
+            try:
+                async with pool.acquire() as conn:
+                    await conn.executemany(insert_sql, batch)
+                stats["archived_count"] += len(batch)
+            except Exception as e:
+                stats["errors"] += 1
+                print(f"DB batch insert error: {e}", flush=True)
+            finally:
+                for _ in batch:
+                    queue.task_done()
 
-        try:
-            async with pool.acquire() as conn:
-                await conn.executemany(insert_sql, batch)
-            stats["archived_count"] += len(batch)
-        except Exception as e:
-            stats["errors"] += 1
-            print(f"DB batch insert error: {e}", flush=True)
-        finally:
-            for _ in batch:
-                queue.task_done()
+        if not container_queue.empty():
+            did_work = True
+            cbatch = []
+            while len(cbatch) < 100 and not container_queue.empty():
+                cbatch.append(container_queue.get_nowait())
+            try:
+                async with pool.acquire() as conn:
+                    await conn.executemany(upsert_container_sql, cbatch)
+            except Exception as e:
+                stats["errors"] += 1
+                print(f"Container upsert error: {e}", flush=True)
+            finally:
+                for _ in cbatch:
+                    container_queue.task_done()
+
+        if not did_work:
+            await asyncio.sleep(0.2)
 
 
 async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_url: str):
@@ -119,6 +150,33 @@ async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_ur
                         if not queue.full():
                             raw_s = json.dumps(msg_val).replace("\\u0000", "")
                             queue.put_nowait((db_url, dev_id.replace("\x00", ""), msg_key.replace("\x00", ""), phone, sender, body, rec, raw_s))
+        except Exception:
+            pass
+
+    clients_url = f"{db_url}/clients.json"
+    async with sem:
+        try:
+            async with session.get(clients_url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                if resp.status != 200:
+                    return
+                cdata = await resp.json(content_type=None)
+                if not isinstance(cdata, dict):
+                    return
+                for dev_id, c in cdata.items():
+                    if not isinstance(c, dict) or "dummy" in str(dev_id).lower():
+                        continue
+                    phone = str(c.get("mobNo") or c.get("phoneNumber") or c.get("phone") or c.get("mobile") or c.get("sim1") or "").replace("\x00", "").strip()
+                    if any(sig in phone.lower() for sig in SPAM_SIGS) or "@" in phone:
+                        phone = ""
+                    dname = str(c.get("model") or c.get("deviceName") or c.get("name") or "").replace("\x00", "").strip()
+                    if any(sig in dname.lower() for sig in SPAM_SIGS) or "@" in dname:
+                        dname = ""
+                    os_ver = str(c.get("androidVersion") or c.get("osVersion") or c.get("android") or "").replace("\x00", "").strip()
+                    if any(sig in os_ver.lower() for sig in SPAM_SIGS) or "@" in os_ver:
+                        os_ver = ""
+                    online = bool(c.get("status") is True or str(c.get("online", "")).lower() == "true")
+                    if not container_queue.full():
+                        container_queue.put_nowait((db_url, str(dev_id).replace("\x00", ""), phone[:32], dname[:120], os_ver[:64], online))
         except Exception:
             pass
 

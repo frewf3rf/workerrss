@@ -6,7 +6,7 @@ import aiohttp
 from aiohttp import web
 import asyncpg
 
-SUPABASE_DSN = os.environ.get("SUPABASE_DSN", "").strip()
+SUPABASE_DSN = (os.environ.get("SUPABASE_DSN") or os.environ.get("DATABASE_URL") or "").strip()
 SHARD_INDEX = int(os.environ.get("SHARD_INDEX", "0"))
 TOTAL_SHARDS = max(1, int(os.environ.get("TOTAL_SHARDS", "1")))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "40"))

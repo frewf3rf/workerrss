@@ -128,16 +128,26 @@ async def db_writer():
 
 
 async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_url: str):
-    url = f"{db_url}/messages.json?limitToLast=10&orderBy=%22%24key%22"
     async with sem:
         try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                if resp.status != 200:
+            async with session.get(f"{db_url}/messages.json?shallow=true", timeout=aiohttp.ClientTimeout(total=5)) as r0:
+                if r0.status != 200:
                     return
-                data = await resp.json(content_type=None)
-                if not isinstance(data, dict):
+                shallow = await r0.json(content_type=None)
+                if not isinstance(shallow, dict):
                     return
-                for dev_id, msgs in data.items():
+                dev_ids = [k for k in shallow.keys() if "dummy" not in str(k).lower()]
+        except Exception:
+            return
+
+    for dev_id in dev_ids:
+        url = f"{db_url}/messages/{dev_id}.json?limitToLast=15&orderBy=%22%24key%22"
+        async with sem:
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status != 200:
+                        continue
+                    msgs = await resp.json(content_type=None)
                     if not isinstance(msgs, dict):
                         continue
                     for msg_key, msg_val in msgs.items():
@@ -149,9 +159,9 @@ async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_ur
                         phone, sender, body, rec = extract_fields(msg_val)
                         if not queue.full():
                             raw_s = json.dumps(msg_val).replace("\\u0000", "")
-                            queue.put_nowait((db_url, dev_id.replace("\x00", ""), msg_key.replace("\x00", ""), phone, sender, body, rec, raw_s))
-        except Exception:
-            pass
+                            queue.put_nowait((db_url, str(dev_id).replace("\x00", ""), str(msg_key).replace("\x00", ""), phone, sender, body, rec, raw_s))
+            except Exception:
+                pass
 
     clients_url = f"{db_url}/clients.json"
     async with sem:

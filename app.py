@@ -156,11 +156,19 @@ async def handle_index(request):
 
 
 async def start_workers(app):
-    urls = []
-    if os.path.exists("urls.json"):
+    all_urls = []
+    if SUPABASE_DSN:
+        try:
+            conn = await asyncpg.connect(SUPABASE_DSN, ssl="require")
+            rows = await conn.fetch("SELECT url FROM unqiuefb WHERE active = TRUE ORDER BY url")
+            await conn.close()
+            all_urls = [r["url"].strip().rstrip("/") for r in rows if r["url"]]
+        except Exception as e:
+            print(f"Failed loading unqiuefb from Supabase: {e}", flush=True)
+    if not all_urls and os.path.exists("urls.json"):
         with open("urls.json", "r", encoding="utf-8") as f:
             all_urls = json.load(f)
-        urls = all_urls[SHARD_INDEX::TOTAL_SHARDS]
+    urls = all_urls[SHARD_INDEX::TOTAL_SHARDS]
     stats["shard_urls"] = len(urls)
     app["writer_task"] = asyncio.create_task(db_writer())
     connector = aiohttp.TCPConnector(limit=CONCURRENCY)

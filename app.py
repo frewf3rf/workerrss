@@ -1,0 +1,191 @@
+import asyncio
+import json
+import os
+import time
+import aiohttp
+from aiohttp import web
+import asyncpg
+
+SUPABASE_DSN = os.environ.get("SUPABASE_DSN", "").strip()
+SHARD_INDEX = int(os.environ.get("SHARD_INDEX", "0"))
+TOTAL_SHARDS = max(1, int(os.environ.get("TOTAL_SHARDS", "1")))
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "40"))
+PORT = int(os.environ.get("PORT", "7860"))
+
+SPAM_SIGS = (
+    "rorindianrat",
+    "kasmjqtchodin2i1",
+    "free otp",
+    "otp panel",
+    "otppanelshub",
+    "luckypanel",
+    "lucky panel",
+    "shankspanel",
+    "shanks panel",
+    "free firebase",
+    "free panel",
+    "system msg",
+    "t.me/",
+    "cosmic_pin",
+    "zzzz_pinned",
+    "zzzz_ror_lock",
+)
+
+stats = {
+    "started_at": time.time(),
+    "shard": f"{SHARD_INDEX}/{TOTAL_SHARDS}",
+    "shard_urls": 0,
+    "cycles": 0,
+    "archived_count": 0,
+    "spam_dropped": 0,
+    "errors": 0,
+    "db_connected": False,
+}
+
+queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
+
+
+def is_spam(key: str, val) -> bool:
+    s = (str(key) + " " + json.dumps(val, ensure_ascii=False)).lower()
+    return any(sig in s for sig in SPAM_SIGS)
+
+
+def extract_fields(val: dict):
+    sender = str(val.get("sender") or val.get("from") or val.get("address") or "").replace("\x00", "")[:120]
+    body = str(val.get("message") or val.get("body") or val.get("text") or "").replace("\x00", "")[:2000]
+    received_at = str(val.get("dateTime") or val.get("date_time") or val.get("datetime") or val.get("time") or "").replace("\x00", "")[:80]
+    phone = str(val.get("number") or val.get("phone") or "").replace("\x00", "")[:32]
+    return phone, sender, body, received_at
+
+
+async def db_writer():
+    if not SUPABASE_DSN:
+        print("SUPABASE_DSN not set; running in dry-run mode.", flush=True)
+        while True:
+            await queue.get()
+            stats["archived_count"] += 1
+            queue.task_done()
+
+    pool = await asyncpg.create_pool(SUPABASE_DSN, min_size=1, max_size=3, ssl="require")
+    stats["db_connected"] = True
+    print("Connected to Supabase PostgreSQL.", flush=True)
+
+    insert_sql = """
+        INSERT INTO firebase_sms_archive
+            (source_url, device_id, msg_key, phone_number, sender, body, received_at, raw_json)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+        ON CONFLICT (source_url, device_id, msg_key) DO NOTHING
+    """
+
+    while True:
+        batch = []
+        item = await queue.get()
+        batch.append(item)
+        while len(batch) < 100 and not queue.empty():
+            batch.append(queue.get_nowait())
+
+        try:
+            async with pool.acquire() as conn:
+                await conn.executemany(insert_sql, batch)
+            stats["archived_count"] += len(batch)
+        except Exception as e:
+            stats["errors"] += 1
+            print(f"DB batch insert error: {e}", flush=True)
+        finally:
+            for _ in batch:
+                queue.task_done()
+
+
+async def poll_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, db_url: str):
+    url = f"{db_url}/messages.json?limitToLast=10&orderBy=%22%24key%22"
+    async with sem:
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                if resp.status != 200:
+                    return
+                data = await resp.json(content_type=None)
+                if not isinstance(data, dict):
+                    return
+                for dev_id, msgs in data.items():
+                    if not isinstance(msgs, dict):
+                        continue
+                    for msg_key, msg_val in msgs.items():
+                        if not isinstance(msg_val, dict):
+                            continue
+                        if is_spam(msg_key, msg_val):
+                            stats["spam_dropped"] += 1
+                            continue
+                        phone, sender, body, rec = extract_fields(msg_val)
+                        if not queue.full():
+                            raw_s = json.dumps(msg_val).replace("\\u0000", "")
+                            queue.put_nowait((db_url, dev_id.replace("\x00", ""), msg_key.replace("\x00", ""), phone, sender, body, rec, raw_s))
+        except Exception:
+            pass
+
+
+async def poll_loop(session: aiohttp.ClientSession, urls: list[str]):
+    sem = asyncio.Semaphore(CONCURRENCY)
+    while True:
+        tasks = [poll_one(session, sem, u) for u in urls]
+        await asyncio.gather(*tasks, return_exceptions=True)
+        stats["cycles"] += 1
+        await asyncio.sleep(1)
+
+
+async def handle_health(request):
+    return web.json_response({"status": "ok", **stats})
+
+
+async def handle_index(request):
+    uptime = int(time.time() - stats["started_at"])
+    html = f"""<!doctype html>
+<html><head><title>Firebase Archiver Shard {stats['shard']}</title>
+<style>body{{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:2rem}}
+.card{{background:#1e293b;padding:1.5rem;border-radius:12px;max-width:520px}}</style></head>
+<body><div class="card">
+<h2>Firebase &rarr; Supabase Archiver (Shard {stats['shard']})</h2>
+<p><b>DB Connected:</b> {stats['db_connected']}</p>
+<p><b>Shard URLs:</b> {stats['shard_urls']}</p>
+<p><b>Poll Cycles:</b> {stats['cycles']}</p>
+<p><b>Messages Archived:</b> {stats['archived_count']}</p>
+<p><b>Spam Dropped:</b> {stats['spam_dropped']}</p>
+<p><b>Errors:</b> {stats['errors']}</p>
+<p><b>Uptime:</b> {uptime}s</p>
+</div></body></html>"""
+    return web.Response(text=html, content_type="text/html")
+
+
+async def start_workers(app):
+    urls = []
+    if os.path.exists("urls.json"):
+        with open("urls.json", "r", encoding="utf-8") as f:
+            all_urls = json.load(f)
+        urls = all_urls[SHARD_INDEX::TOTAL_SHARDS]
+    stats["shard_urls"] = len(urls)
+    app["writer_task"] = asyncio.create_task(db_writer())
+    connector = aiohttp.TCPConnector(limit=CONCURRENCY)
+    app["http_session"] = aiohttp.ClientSession(connector=connector)
+    app["poll_task"] = asyncio.create_task(poll_loop(app["http_session"], urls))
+    print(f"Shard {SHARD_INDEX}/{TOTAL_SHARDS} started with {len(urls)} URLs (concurrency={CONCURRENCY}).", flush=True)
+
+
+async def cleanup_workers(app):
+    if "poll_task" in app:
+        app["poll_task"].cancel()
+    if "writer_task" in app:
+        app["writer_task"].cancel()
+    if "http_session" in app:
+        await app["http_session"].close()
+
+
+def main():
+    app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/health", handle_health)
+    app.on_startup.append(start_workers)
+    app.on_cleanup.append(cleanup_workers)
+    web.run_app(app, host="0.0.0.0", port=PORT)
+
+
+if __name__ == "__main__":
+    main()
